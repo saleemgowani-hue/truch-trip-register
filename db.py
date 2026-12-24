@@ -1,13 +1,11 @@
-"""Database layer (Supabase / Postgres) - online version."""
-import hashlib, io, re, secrets, sqlite3, tempfile, zipfile
+"""Database layer (Supabase API) - online version."""
+import base64, hashlib, io, re, secrets, sqlite3, tempfile, zipfile
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-import psycopg
+import requests
 import streamlit as st
-from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
 
 IST = timezone(timedelta(hours=5, minutes=30))
 PAPER_TYPES = ["Registration (RC)", "Fitness", "Insurance", "Permit (State)",
@@ -38,48 +36,99 @@ def secret(k, default=""):
         return default
 
 
-SCHEMA = secret("SCHEMA") or "truck_trip"
-if not re.fullmatch(r"[a-z_][a-z0-9_]*", SCHEMA):
-    raise SetupError("SCHEMA me sirf chhote akshar, ank aur _ likhein.")
-_pool = None
+FLOATS = ("net_wt", "capacity", "amount")
+
+
+class DbError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def _lit(sql, a):
+    """? ki jagah surakshit parameter. Value kabhi SQL ke andar nahi likhi jati."""
+    vals, parts = [], sql.split("?")
+    if len(parts) != len(a) + 1:
+        raise ValueError("SQL parameter count")
+    out = parts[0]
+    for v, rest in zip(a, parts[1:]):
+        n = len(vals)
+        if isinstance(v, (bytes, bytearray)):
+            v, cast = base64.b64encode(v).decode(), f"decode($1->>{n}, 'base64')"
+        elif isinstance(v, float):
+            cast = f"($1->>{n})::float8"
+        elif isinstance(v, int):
+            cast = f"($1->>{n})::bigint"
+        else:
+            cast = f"($1->>{n})::text"
+        if v is None:
+            cast = "NULL"
+        vals.append(v)
+        out += cast + rest
+    return {"q": out, "p": vals}
+
+
+def _call(fn, body):
+    key = secret("SUPABASE_KEY")
+    head = {"apikey": key}
+    if key.startswith("eyJ"):  # purani service_role key
+        head["Authorization"] = "Bearer " + key
+    try:
+        r = _http.post(_url() + "/rest/v1/rpc/" + fn, json=body, headers=head, timeout=60)
+    except requests.RequestException as e:
+        raise DbError("NET", "Supabase tak connection nahi pahuncha.") from e
+    if r.ok:
+        return r.json() if r.content else None
+    try:
+        j = r.json()
+    except ValueError:
+        j = {}
+    raise DbError(str(j.get("code") or r.status_code), str(j.get("message") or r.reason))
+
+
+def _url():
+    m = re.match(r"https?://[^/]+", secret("SUPABASE_URL"))
+    return m[0] if m else ""
+
+
+_http = requests.Session()
+_ready = False
 _cache = {}
 
 
-def _sql(s):
-    s = re.sub(r"\b(FROM|INTO|UPDATE|JOIN)\s+(settings|trucks|materials|drivers|trips|papers|paper_files)\b",
-               rf"\1 {SCHEMA}.\2", s)
-    return s.replace("?", "%s")
-
-
-class _Conn:
-    """? wali SQL ko Postgres ke hisab se chalata hai."""
-    def __init__(self, c):
-        self.c = c
+class _Batch:
+    def __init__(self):
+        self.jobs = []
 
     def execute(self, sql, a=()):
-        return self.c.execute(_sql(sql), a)
+        self.jobs.append(_lit(sql, a))
 
     def executemany(self, sql, rows):
-        rows = list(rows)
-        if rows:
-            self.c.cursor().executemany(_sql(sql), rows)
+        for r in rows:
+            self.execute(sql, r)
 
 
 @contextmanager
 def conn():
     """Sab kuch ek saath save hota hai, ya kuch bhi nahi."""
-    with _pool.connection() as c, c.transaction():
-        yield _Conn(c)
+    b = _Batch()
+    yield b
+    if b.jobs:
+        _call("truck_trip_write", {"jobs": b.jobs})
 
 
 def q(sql, *a):
-    with _pool.connection() as c:
-        return c.execute(_sql(sql), a).fetchall()
+    rows = _call("truck_trip_read", _lit(sql, a))
+    for r in rows:
+        for k in FLOATS:
+            if r.get(k) is not None:
+                r[k] = float(r[k])
+    return rows
 
 
 def x(sql, *a):
-    with _pool.connection() as c:
-        c.execute(_sql(sql), a)
+    with conn() as c:
+        c.execute(sql, a)
 
 
 def get(k, default=""):
@@ -97,25 +146,21 @@ def put(k, v):
 
 
 def init():
-    global _pool
-    if _pool:
+    global _ready
+    if _ready:
         return
-    url = secret("DATABASE_URL")
-    if not url or not secret("APP_PASSWORD"):
-        raise SetupError("Streamlit ke Secrets me DATABASE_URL, DB_PASSWORD aur APP_PASSWORD bharein.")
-    kw = dict(autocommit=True, prepare_threshold=None, row_factory=dict_row, connect_timeout=15)
-    if secret("DB_PASSWORD"):
-        kw["password"] = secret("DB_PASSWORD")
+    if not _url() or not secret("SUPABASE_KEY") or not secret("APP_PASSWORD"):
+        raise SetupError("Streamlit ke Secrets me SUPABASE_URL, SUPABASE_KEY aur APP_PASSWORD bharein.")
     try:
-        with psycopg.connect(url, **kw) as c:
-            ok = c.execute("SELECT to_regclass(%s) t", (SCHEMA + ".paper_files",)).fetchone()["t"]
-    except psycopg.Error as e:
-        raise SetupError("Supabase se connection nahi hua. Secrets me DATABASE_URL (Session pooler wala) "
-                         "aur DB_PASSWORD check karein.") from e
-    if not ok:
-        raise SetupError("Supabase me tables nahi mili. SQL Editor me supabase_setup.sql chalayein.")
-    _pool = ConnectionPool(url, kwargs=kw, min_size=1, max_size=4, max_idle=300,
-                           check=ConnectionPool.check_connection, open=True)
+        q("SELECT COUNT(*) n FROM paper_files")
+    except DbError as e:
+        if e.code in ("401", "403", "42501"):
+            raise SetupError("SUPABASE_KEY sahi nahi hai. Supabase ki Secret key (sb_secret_...) daalein, "
+                             "Publishable key nahi.") from e
+        if e.code in ("PGRST202", "42P01"):
+            raise SetupError("Supabase me tables nahi mili. SQL Editor me supabase_setup.sql chalayein.") from e
+        raise SetupError(f"Supabase se connection nahi hua. SUPABASE_URL check karein. ({e.code})") from e
+    _ready = True
 
 
 # ---------- helpers ----------
@@ -264,8 +309,8 @@ def save_paper(truck_id, p, file=None, paper_id=None):
 
 
 def read_file(name):
-    r = q("SELECT data FROM paper_files WHERE name=?", name) if name else []
-    return bytes(r[0]["data"]) if r else None
+    r = q("SELECT encode(data, 'base64') data FROM paper_files WHERE name=?", name) if name else []
+    return base64.b64decode(r[0]["data"]) if r else None
 
 
 # ---------- password ----------
@@ -326,9 +371,11 @@ def restore(data):
                 c.executemany(f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?' * len(cols))})", got[t])
             c.executemany("INSERT INTO paper_files VALUES(?,?)", files)
             for t in ("trucks", "trips", "papers"):
-                c.execute(f"SELECT setval(pg_get_serial_sequence('{SCHEMA}.{t}','id'),"
+                c.execute(f"SELECT setval(pg_get_serial_sequence('truck_trip.{t}','id'),"
                           f" (SELECT COALESCE(MAX(id),0)+1 FROM {t}), false)")
-    except (zipfile.BadZipFile, KeyError, sqlite3.DatabaseError, psycopg.DataError, psycopg.IntegrityError) as e:
+    except (zipfile.BadZipFile, KeyError, sqlite3.DatabaseError, DbError) as e:
+        if isinstance(e, DbError) and e.code[:2] not in ("22", "23"):
+            raise
         raise ValueError("Yeh is software ki sahi backup file nahi hai.") from e
     finally:
         _cache.clear()

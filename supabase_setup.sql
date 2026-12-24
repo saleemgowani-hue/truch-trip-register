@@ -68,3 +68,51 @@ alter table truck_trip.trips       enable row level security;
 alter table truck_trip.papers      enable row level security;
 alter table truck_trip.paper_files enable row level security;
 
+
+-- Software isi raaste se data padhta / likhta hai. Yeh sirf truck_trip ki tables chhu sakta hai,
+-- project ki baaki tables nahi, aur sirf Secret key se chalta hai.
+do $$ begin
+  if not exists (select 1 from pg_roles where rolname = 'truck_trip_app') then
+    create role truck_trip_app nologin noinherit;
+  end if;
+end $$;
+grant truck_trip_app to postgres with set true;
+grant usage on schema truck_trip to truck_trip_app;
+grant select, insert, update, delete on all tables in schema truck_trip to truck_trip_app;
+grant usage, select, update on all sequences in schema truck_trip to truck_trip_app;
+
+do $$ declare t text; begin
+  foreach t in array array['settings','trucks','materials','drivers','trips','papers','paper_files'] loop
+    execute format('drop policy if exists app_all on truck_trip.%I', t);
+    execute format('create policy app_all on truck_trip.%I to truck_trip_app using (true) with check (true)', t);
+  end loop;
+end $$;
+
+create or replace function public.truck_trip_read(q text, p jsonb) returns json
+language plpgsql security definer set search_path = truck_trip, pg_temp as $f$
+declare r json;
+begin
+  execute 'select coalesce(json_agg(row_to_json(t)), ''[]''::json) from (' || q || ') t' into r using p;
+  return r;
+end $f$;
+
+create or replace function public.truck_trip_write(jobs jsonb) returns void
+language plpgsql security definer set search_path = truck_trip, pg_temp as $f$
+declare j jsonb;
+begin
+  for j in select value from jsonb_array_elements(jobs) loop
+    execute j->>'q' using j->'p';
+  end loop;
+end $f$;
+
+revoke all on function public.truck_trip_read(text, jsonb) from public, anon, authenticated;
+revoke all on function public.truck_trip_write(jsonb) from public, anon, authenticated;
+grant execute on function public.truck_trip_read(text, jsonb) to service_role;
+grant execute on function public.truck_trip_write(jsonb) to service_role;
+
+grant create on schema public to truck_trip_app;
+alter function public.truck_trip_read(text, jsonb) owner to truck_trip_app;
+alter function public.truck_trip_write(jsonb) owner to truck_trip_app;
+revoke create on schema public from truck_trip_app;
+
+notify pgrst, 'reload schema';
