@@ -1,5 +1,6 @@
 import calendar
 import re
+import time
 from datetime import date, datetime, timedelta
 from html import escape
 from urllib.parse import quote
@@ -11,7 +12,11 @@ import db
 import reports as R
 
 st.set_page_config(page_title="Truck Trip Register", page_icon="🚛", layout="wide")
-db.init()
+try:
+    db.init()
+except db.SetupError as e:
+    st.error(str(e))
+    st.stop()
 S = st.session_state
 
 PAGES = [("dash", "📊 Dashboard", "#1257B0"), ("entry", "➕ Trip Entry", "#2E7D32"),
@@ -44,24 +49,14 @@ if not S.get("ok"):
     _, mid, _ = st.columns([1, 1.3, 1])
     with mid:
         st.title("🚛 Truck Trip Register")
-        first = not db.get("pw")
         with st.form("login"):
-            if first:
-                st.write("Pehli baar: apna password banaiye.")
-            p1 = st.text_input("Password", type="password")
-            p2 = st.text_input("Password dobara", type="password") if first else p1
-            if st.form_submit_button("Password banayein" if first else "Login", type="primary", width="stretch"):
-                if first and len(p1) < 4:
-                    st.error("Password kam se kam 4 akshar ka rakhein.")
-                elif p1 != p2:
-                    st.error("Dono password alag hain.")
-                elif first or db.check_password(p1):
-                    if first:
-                        db.set_password(p1)
+            pw = st.text_input("Password", type="password")
+            if st.form_submit_button("Login", type="primary", width="stretch"):
+                if db.check_password(pw):
                     S.ok = True
                     st.rerun()
-                else:
-                    st.error("Password galat hai.")
+                time.sleep(1.5)
+                st.error("Password galat hai.")
         st.caption("SSG Softech Solution | 9993199719")
     st.stop()
 
@@ -97,7 +92,7 @@ def paper_rows(rows):
 # ---------- dashboard ----------
 if page == "dash":
     st.header("Dashboard")
-    today = date.today()
+    today = db.today()
     m = db.trips(today.replace(day=1), today.replace(day=calendar.monthrange(today.year, today.month)[1]))
     c = st.columns(4)
     c[0].metric("Aaj ki trips", sum(r["date"] == str(today) for r in m))
@@ -125,7 +120,7 @@ elif page == "entry":
     st.header("Trip Entry")
     n = S.setdefault("entry_n", 0)
     last = S.get("last", {})
-    now = datetime.now()
+    now = db.now()
     start = int(db.get("day_start", "7"))
     work_day = (now - timedelta(days=1)).date() if now.hour < start else now.date()
     with st.form("entry", border=True):
@@ -177,6 +172,7 @@ elif page == "entry":
             KEYS = [("date", "DATE"), ("vehicle", "VE"), ("material", "MATERIAL"),
                     ("net_wt", "NET"), ("time", "TIME"), ("driver", "DRIVER")]
             good, bad, dup = [], [], 0
+            have = db.trip_keys()
             try:
                 sheets = pd.read_excel(up, sheet_name=None, header=None, dtype=object)
             except Exception:
@@ -205,7 +201,7 @@ elif page == "entry":
                     except (ValueError, TypeError, OverflowError):
                         bad.append(f"{name}, line {i + 1}")
                         continue
-                    if db.find_dup(dt.date(), g["vehicle"], tm):
+                    if (str(dt.date()), db.clean_vehicle(g["vehicle"]), tm) in have:
                         dup += 1
                     else:
                         good.append({**g, "date": str(dt.date()), "net_wt": wt, "time": tm})
@@ -258,13 +254,13 @@ elif page == "report":
     c = st.columns(3)
     mode = c[0].radio("Report", ["Mahine ki", "Date se date tak"], horizontal=True)
     if mode == "Mahine ki":
-        ms = db.months() or [date.today().strftime("%Y-%m")]
+        ms = db.months() or [db.today().strftime("%Y-%m")]
         mon = c[1].selectbox("Mahina", ms, format_func=lambda s: date.fromisoformat(s + "-01").strftime("%B %Y"))
         d1, d2 = mon + "-01", mon + "-31"
         title = date.fromisoformat(d1).strftime("%B %Y")
     else:
-        d1 = c[1].date_input("Kab se", date.today().replace(day=1), format="DD-MM-YYYY")
-        d2 = c[2].date_input("Kab tak", date.today(), format="DD-MM-YYYY")
+        d1 = c[1].date_input("Kab se", db.today().replace(day=1), format="DD-MM-YYYY")
+        d2 = c[2].date_input("Kab tak", db.today(), format="DD-MM-YYYY")
         title = f"{d1:%d-%m-%Y} se {d2:%d-%m-%Y}"
         if d1 > d2:
             st.error("'Kab se' ki date 'Kab tak' se pehle honi chahiye.")
@@ -333,7 +329,7 @@ elif page == "papers":
                     f"{p['truck']} - {p['type']}: {R.dmy(p['expiry'])} ({db.days_text(p['days'])})" for p in show)
                 c = st.columns(3)
                 c[0].download_button("⬇️ Expiry report PDF", R.papers_pdf(show, db.days_text, company),
-                                     f"Truck Papers {date.today():%d-%m-%Y}.pdf", "application/pdf", width="stretch")
+                                     f"Truck Papers {db.today():%d-%m-%Y}.pdf", "application/pdf", width="stretch")
                 c[1].link_button("WhatsApp par reminder bhejein",
                                  f"https://wa.me/{db.get('whatsapp')}?text={quote(msg)}", width="stretch")
             else:
@@ -354,10 +350,10 @@ elif page == "papers":
                 st.info(f"Abhi ka {ty}: expiry {R.dmy(cur['expiry'])} ({db.days_text(cur['days'])})")
                 fix = st.radio("Kya karna hai?", ["Renew (naya paper aaya hai)", "Galti sudharni hai"],
                                horizontal=True).startswith("Galti")
-                fp = db.DOCS / cur["file"]
-                if cur["file"] and fp.exists():
-                    st.download_button("Lagi hui copy download karein", fp.read_bytes(),
-                                       f"{tk['number']} {re.sub(r'[^A-Za-z0-9 ]', '', ty)}{fp.suffix}")
+                copy = db.read_file(cur["file"])
+                if copy:
+                    st.download_button("Lagi hui copy download karein", copy,
+                                       f"{tk['number']} {re.sub(r'[^A-Za-z0-9 ]', '', ty)}.{cur['file'].rsplit('.', 1)[-1]}")
             pre = cur if fix else {}
             k = f"{tk['id']}{ty}{fix}{S.get('pn', 0)}"
             with st.form("paper" + k):
@@ -484,10 +480,10 @@ else:
     if st.button("Backup taiyar karein"):
         S.bk = db.backup_bytes()
     if S.get("bk"):
-        st.download_button("⬇️ Backup download", S.bk, f"TruckTrip Backup {date.today():%d-%m-%Y}.zip", type="primary")
+        st.download_button("⬇️ Backup download", S.bk, f"TruckTrip Backup {db.today():%d-%m-%Y}.zip", type="primary")
     with st.expander("Backup se data wapas layein"):
         up = st.file_uploader("Backup zip", type=["zip"])
-        if up and st.checkbox("Haan, abhi ka data hatakar backup ka data laayein") and st.button("Restore karein"):
+        if up and st.checkbox("Haan, abhi ka data hatakar backup ka data laayein (offline wali backup bhi chalegi)") and st.button("Restore karein"):
             try:
                 db.restore(up.getvalue())
             except ValueError as e:

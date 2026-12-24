@@ -1,85 +1,121 @@
-"""Database layer (SQLite). Saara data 'data' folder me rehta hai."""
-import csv, hashlib, io, os, re, secrets, sqlite3, sys, tempfile, zipfile
+"""Database layer (Supabase / Postgres) - online version."""
+import hashlib, io, re, secrets, sqlite3, tempfile, zipfile
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("TRIP_DATA_DIR", BASE / "data"))
-DOCS = DATA / "docs"
-DBF = DATA / "trips.db"
+import psycopg
+import streamlit as st
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
+IST = timezone(timedelta(hours=5, minutes=30))
 PAPER_TYPES = ["Registration (RC)", "Fitness", "Insurance", "Permit (State)",
                "National Permit", "PUC", "Road Tax"]
+TABLES = {  # restore me isi kram se data jata hai
+    "settings": "k v", "trucks": "id number owner model chassis engine capacity highlight",
+    "materials": "name", "drivers": "name",
+    "trips": "id date vehicle material net_wt time driver challan remark",
+    "papers": "id truck_id type number issue expiry agency amount remark file active saved_at"}
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE IF NOT EXISTS trucks(
-  id INTEGER PRIMARY KEY, number TEXT UNIQUE NOT NULL, owner TEXT DEFAULT '',
-  model TEXT DEFAULT '', chassis TEXT DEFAULT '', engine TEXT DEFAULT '',
-  capacity REAL, highlight INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS materials(name TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS drivers(name TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS trips(
-  id INTEGER PRIMARY KEY, date TEXT NOT NULL, vehicle TEXT NOT NULL,
-  material TEXT NOT NULL, net_wt REAL NOT NULL, time TEXT NOT NULL,
-  driver TEXT NOT NULL, challan TEXT DEFAULT '', remark TEXT DEFAULT '');
-CREATE INDEX IF NOT EXISTS ix_trip_date ON trips(date);
-CREATE TABLE IF NOT EXISTS papers(
-  id INTEGER PRIMARY KEY,
-  truck_id INTEGER NOT NULL REFERENCES trucks(id) ON DELETE CASCADE,
-  type TEXT NOT NULL, number TEXT DEFAULT '', issue TEXT, expiry TEXT NOT NULL,
-  agency TEXT DEFAULT '', amount REAL, remark TEXT DEFAULT '',
-  file TEXT DEFAULT '', active INTEGER DEFAULT 1, saved_at TEXT);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_paper ON papers(truck_id, type) WHERE active=1;
-"""
+
+class SetupError(Exception):
+    pass
+
+
+def now():
+    return datetime.now(IST).replace(tzinfo=None)
+
+
+def today():
+    return now().date()
+
+
+def secret(k, default=""):
+    try:
+        return str(st.secrets.get(k, default)).strip()
+    except FileNotFoundError:
+        return default
+
+
+SCHEMA = secret("SCHEMA") or "truck_trip"
+if not re.fullmatch(r"[a-z_][a-z0-9_]*", SCHEMA):
+    raise SetupError("SCHEMA me sirf chhote akshar, ank aur _ likhein.")
+_pool = None
+_cache = {}
+
+
+def _sql(s):
+    s = re.sub(r"\b(FROM|INTO|UPDATE|JOIN)\s+(settings|trucks|materials|drivers|trips|papers|paper_files)\b",
+               rf"\1 {SCHEMA}.\2", s)
+    return s.replace("?", "%s")
+
+
+class _Conn:
+    """? wali SQL ko Postgres ke hisab se chalata hai."""
+    def __init__(self, c):
+        self.c = c
+
+    def execute(self, sql, a=()):
+        return self.c.execute(_sql(sql), a)
+
+    def executemany(self, sql, rows):
+        rows = list(rows)
+        if rows:
+            self.c.cursor().executemany(_sql(sql), rows)
 
 
 @contextmanager
 def conn():
-    c = sqlite3.connect(DBF, timeout=15)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
-    try:
-        yield c
-        c.commit()
-    except BaseException:
-        c.rollback()
-        raise
-    finally:
-        c.close()
+    """Sab kuch ek saath save hota hai, ya kuch bhi nahi."""
+    with _pool.connection() as c, c.transaction():
+        yield _Conn(c)
 
 
 def q(sql, *a):
-    with conn() as c:
-        return [dict(r) for r in c.execute(sql, a)]
+    with _pool.connection() as c:
+        return c.execute(_sql(sql), a).fetchall()
 
 
 def x(sql, *a):
-    with conn() as c:
-        return c.execute(sql, a).lastrowid
+    with _pool.connection() as c:
+        c.execute(_sql(sql), a)
 
 
 def get(k, default=""):
-    r = q("SELECT v FROM settings WHERE k=?", k)
-    return r[0]["v"] if r else default
+    if k == "pw":
+        r = q("SELECT v FROM settings WHERE k='pw'")
+        return r[0]["v"] if r else default
+    if not _cache:
+        _cache.update({"_": ""}, **{r["k"]: r["v"] for r in q("SELECT k, v FROM settings WHERE k<>'pw'")})
+    return _cache.get(k, default)
 
 
 def put(k, v):
     x("INSERT INTO settings VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, str(v))
+    _cache.clear()
 
 
 def init():
-    DOCS.mkdir(parents=True, exist_ok=True)
-    with conn() as c:
-        c.executescript(SCHEMA)
-    if not get("seeded"):
-        f = BASE / "seed_trips.csv"
-        if f.exists():
-            with open(f, encoding="utf-8") as fh:
-                add_trips(list(csv.DictReader(fh)))
-            x("UPDATE trucks SET highlight=1 WHERE number='BR01GP9463'")
-        put("seeded", "1")
+    global _pool
+    if _pool:
+        return
+    url = secret("DATABASE_URL")
+    if not url or not secret("APP_PASSWORD"):
+        raise SetupError("Streamlit ke Secrets me DATABASE_URL, DB_PASSWORD aur APP_PASSWORD bharein.")
+    kw = dict(autocommit=True, prepare_threshold=None, row_factory=dict_row, connect_timeout=15)
+    if secret("DB_PASSWORD"):
+        kw["password"] = secret("DB_PASSWORD")
+    try:
+        with psycopg.connect(url, **kw) as c:
+            ok = c.execute("SELECT to_regclass(%s) t", (SCHEMA + ".paper_files",)).fetchone()["t"]
+    except psycopg.Error as e:
+        raise SetupError("Supabase se connection nahi hua. Secrets me DATABASE_URL (Session pooler wala) "
+                         "aur DB_PASSWORD check karein.") from e
+    if not ok:
+        raise SetupError("Supabase me tables nahi mili. SQL Editor me supabase_setup.sql chalayein.")
+    _pool = ConnectionPool(url, kwargs=kw, min_size=1, max_size=4, max_idle=300,
+                           check=ConnectionPool.check_connection, open=True)
 
 
 # ---------- helpers ----------
@@ -103,10 +139,14 @@ def parse_time(s):
 
 
 # ---------- trips ----------
-def _ensure(c, t):
-    c.execute("INSERT OR IGNORE INTO trucks(number) VALUES(?)", (t["vehicle"],))
-    c.execute("INSERT OR IGNORE INTO materials VALUES(?)", (t["material"],))
-    c.execute("INSERT OR IGNORE INTO drivers VALUES(?)", (t["driver"],))
+def _ensure(c, rows):
+    for table, key in (("trucks", "vehicle"), ("materials", "material"), ("drivers", "driver")):
+        col = "number" if table == "trucks" else "name"
+        c.executemany(f"INSERT INTO {table}({col}) VALUES(?) ON CONFLICT DO NOTHING",
+                      [(n,) for n in sorted({t[key] for t in rows})])
+
+
+FIELDS = ("date", "vehicle", "material", "net_wt", "time", "driver", "challan", "remark")
 
 
 def _norm(t):
@@ -121,22 +161,25 @@ def find_dup(d, vehicle, time, skip_id=0):
              str(d), clean_vehicle(vehicle), time, skip_id)
 
 
+def trip_keys():
+    return {(r["date"], r["vehicle"], r["time"]) for r in q("SELECT date, vehicle, time FROM trips")}
+
+
 def add_trips(rows):
+    rows = [_norm(t) for t in rows]
     with conn() as c:
-        for t in map(_norm, rows):
-            _ensure(c, t)
-            c.execute("INSERT INTO trips(date,vehicle,material,net_wt,time,driver,challan,remark)"
-                      " VALUES(:date,:vehicle,:material,:net_wt,:time,:driver,:challan,:remark)", t)
+        _ensure(c, rows)
+        c.executemany(f"INSERT INTO trips({','.join(FIELDS)}) VALUES(?,?,?,?,?,?,?,?)",
+                      [tuple(t[f] for f in FIELDS) for t in rows])
 
 
 def save_edits(updates, deletes):
+    rows = [_norm(t) for t in updates]
     with conn() as c:
-        for t in map(_norm, updates):
-            _ensure(c, t)
-            c.execute("UPDATE trips SET date=:date,vehicle=:vehicle,material=:material,"
-                      "net_wt=:net_wt,time=:time,driver=:driver,challan=:challan,"
-                      "remark=:remark WHERE id=:id", t)
-        c.executemany("DELETE FROM trips WHERE id=?", [(i,) for i in deletes])
+        _ensure(c, rows)
+        c.executemany("UPDATE trips SET " + ",".join(f + "=?" for f in FIELDS) + " WHERE id=?",
+                      [tuple(t[f] for f in FIELDS) + (int(t["id"]),) for t in rows])
+        c.executemany("DELETE FROM trips WHERE id=?", [(int(i),) for i in deletes])
 
 
 def trips(d1, d2, vehicles=(), materials=(), drivers=(), by_time=False):
@@ -168,7 +211,7 @@ def rename(kind, old, new):
         if kind == "trucks":
             c.execute("UPDATE trucks SET number=? WHERE number=?", (new, old))
         else:
-            c.execute(f"INSERT OR IGNORE INTO {kind} VALUES(?)", (new,))
+            c.execute(f"INSERT INTO {kind} VALUES(?) ON CONFLICT DO NOTHING", (new,))
             c.execute(f"DELETE FROM {kind} WHERE name=?", (old,))
         c.execute(f"UPDATE trips SET {col}=? WHERE {col}=?", (new, old))
 
@@ -183,7 +226,7 @@ def papers(truck_id=None, active=1):
         a.append(truck_id)
     rows = q(sql + " ORDER BY p.expiry, t.number", *a)
     for r in rows:
-        r["days"] = (date.fromisoformat(r["expiry"]) - date.today()).days
+        r["days"] = (date.fromisoformat(r["expiry"]) - today()).days
         r["status"] = status(r["days"])
     return rows
 
@@ -204,10 +247,11 @@ def save_paper(truck_id, p, file=None, paper_id=None):
     if file is not None:
         ext = re.sub(r"[^a-z0-9.]", "", Path(file.name).suffix.lower())
         fname = f"{truck_id}_{secrets.token_hex(6)}{ext}"
-        (DOCS / fname).write_bytes(file.getvalue())
     v = (p["number"].strip(), str(p["issue"]) if p["issue"] else None, str(p["expiry"]),
          p["agency"].strip(), p["amount"], p["remark"].strip())
     with conn() as c:
+        if fname:
+            c.execute("INSERT INTO paper_files VALUES(?,?)", (fname, file.getvalue()))
         if paper_id:
             c.execute("UPDATE papers SET number=?,issue=?,expiry=?,agency=?,amount=?,remark=?"
                       + (",file=?" if fname else "") + " WHERE id=?",
@@ -216,7 +260,12 @@ def save_paper(truck_id, p, file=None, paper_id=None):
             c.execute("UPDATE papers SET active=0 WHERE truck_id=? AND type=?", (truck_id, p["type"]))
             c.execute("INSERT INTO papers(number,issue,expiry,agency,amount,remark,file,truck_id,"
                       "type,saved_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                      v + (fname, truck_id, p["type"], datetime.now().isoformat(" ", "minutes")))
+                      v + (fname, truck_id, p["type"], now().isoformat(" ", "minutes")))
+
+
+def read_file(name):
+    r = q("SELECT data FROM paper_files WHERE name=?", name) if name else []
+    return bytes(r[0]["data"]) if r else None
 
 
 # ---------- password ----------
@@ -226,51 +275,60 @@ def set_password(pw):
 
 
 def check_password(pw):
+    if not get("pw"):  # pehli baar: Secrets wala APP_PASSWORD
+        return secrets.compare_digest(pw.encode(), secret("APP_PASSWORD").encode())
     salt, h = get("pw").split(":")
     return secrets.compare_digest(
         h, hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 200_000).hex())
 
 
-# ---------- backup ----------
+# ---------- backup (offline version ki backup file bhi chalti hai) ----------
 def backup_bytes():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / "trips.db"
-        src, dst = sqlite3.connect(DBF), sqlite3.connect(tmp)
-        src.backup(dst)
-        src.close(); dst.close()
+        d = sqlite3.connect(tmp)
+        for t, cols in TABLES.items():
+            cols = cols.split()
+            d.execute(f"CREATE TABLE {t}({','.join(cols)})")
+            d.executemany(f"INSERT INTO {t} VALUES({','.join('?' * len(cols))})",
+                          [tuple(r[c] for c in cols) for r in q(f"SELECT * FROM {t}") if r.get("k") != "pw"])
+        d.commit()
+        d.close()
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(tmp, "trips.db")
-            for f in DOCS.iterdir():
-                z.write(f, f"docs/{f.name}")
+            for r in q("SELECT name FROM paper_files"):
+                z.writestr("docs/" + r["name"], read_file(r["name"]))
         return buf.getvalue()
 
 
 def restore(data):
-    """Galat file ho to ValueError, aur maujooda data ko haath nahi lagta."""
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td) / "trips.db"
-        try:
+    """Galat file ho to ValueError, aur maujooda data ko haath nahi lagta. Password nahi badalta."""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "trips.db"
             z = zipfile.ZipFile(io.BytesIO(data))
             tmp.write_bytes(z.read("trips.db"))
             src = sqlite3.connect(tmp)
             try:
-                for t in ("trips", "trucks", "papers", "settings"):
-                    src.execute(f"SELECT 1 FROM {t} LIMIT 1")
-                files = {Path(n).name: z.read(n) for n in z.namelist()
-                         if n.startswith("docs/") and not n.endswith("/")}
-                dst = sqlite3.connect(DBF)
-                src.backup(dst)
-                dst.close()
+                got = {t: src.execute(f"SELECT {','.join(c.split())} FROM {t}").fetchall()
+                       for t, c in TABLES.items()}
             finally:
                 src.close()
-        except (zipfile.BadZipFile, KeyError, sqlite3.DatabaseError) as e:
-            raise ValueError("Yeh is software ki backup file nahi hai.") from e
-        for n, b in files.items():
-            (DOCS / n).write_bytes(b)
-
-
-if __name__ == "__main__" and sys.argv[1:] == ["reset-password"]:
-    init()
-    x("DELETE FROM settings WHERE k='pw'")
-    print("Password hat gaya. Ab software kholkar naya password banaiye.")
+        files = [(Path(n).name, z.read(n)) for n in z.namelist() if n.startswith("docs/") and not n.endswith("/")]
+        got["settings"] = [r for r in got["settings"] if r[0] not in ("pw", "seeded")]
+        with conn() as c:
+            c.execute("DELETE FROM paper_files")
+            for t in reversed(TABLES):
+                c.execute(f"DELETE FROM {t}" + (" WHERE k<>'pw'" if t == "settings" else ""))
+            for t, cols in TABLES.items():
+                cols = cols.split()
+                c.executemany(f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?' * len(cols))})", got[t])
+            c.executemany("INSERT INTO paper_files VALUES(?,?)", files)
+            for t in ("trucks", "trips", "papers"):
+                c.execute(f"SELECT setval(pg_get_serial_sequence('{SCHEMA}.{t}','id'),"
+                          f" (SELECT COALESCE(MAX(id),0)+1 FROM {t}), false)")
+    except (zipfile.BadZipFile, KeyError, sqlite3.DatabaseError, psycopg.DataError, psycopg.IntegrityError) as e:
+        raise ValueError("Yeh is software ki sahi backup file nahi hai.") from e
+    finally:
+        _cache.clear()

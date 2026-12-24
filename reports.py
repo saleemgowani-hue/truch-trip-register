@@ -13,6 +13,8 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from db import today
+
 COLS = [("date", "DATE", 14), ("vehicle", "VEHICLE", 17), ("material", "MATERIAL", 20),
         ("net_wt", "NET WT. (MT)", 15), ("time", "TIME", 10), ("driver", "DRIVER", 18)]
 EXTRA = [("challan", "CHALLAN NO.", 16), ("remark", "REMARK", 22)]
@@ -142,7 +144,7 @@ def _build(story, wide=False):
     def foot(cv, d):
         cv.setFont("Helvetica", 8)
         cv.setFillColor(colors.grey)
-        cv.drawString(12 * mm, 7 * mm, "Printed: " + date.today().strftime("%d-%m-%Y"))
+        cv.drawString(12 * mm, 7 * mm, "Printed: " + today().strftime("%d-%m-%Y"))
         cv.drawRightString(d.pagesize[0] - 12 * mm, 7 * mm, f"Page {d.page}")
 
     SimpleDocTemplate(b, pagesize=landscape(A4) if wide else A4, leftMargin=12 * mm,

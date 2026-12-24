@@ -1,0 +1,11 @@
+[server]
+
+
+maxUploadSize = 10
+[browser]
+gatherUsageStats = false
+[theme]
+base = "light"
+primaryColor = "#1257B0"
+[client]
+toolbarMode = "minimal"
