@@ -16,7 +16,7 @@ import reports as R
 
 # GitHub par naya code aane ke baad Streamlit purane db.py / reports.py ko memory me rakh sakta hai.
 # Code badalne par VERSION teeno file me ek saath badhayein.
-VERSION = 2
+VERSION = 3
 if getattr(db, "VERSION", 0) != VERSION or getattr(R, "VERSION", 0) != VERSION:
     db = importlib.reload(db)
     R = importlib.reload(R)
@@ -280,13 +280,14 @@ elif page == "entry":
             dr = pick("Driver Name", D, last.get("driver"), key=f"dr{n}")
         with c[3]:
             mt = pick("Coal Material", M, last.get("material"), key=f"m{n}")
-        c = st.columns([1, 1, 1, 1.4, 1.4])
-        w = c[0].number_input("Net Weight (MT)", 0.0, value=None, step=0.01, format="%.3f", placeholder="32.820", key=f"w{n}")
-        rate = c[1].number_input("Rate/MT (₹)", 0.0, value=None, step=1.0, placeholder="Master wala", key=f"rt{n}",
+        c = st.columns([1, 1, 1, 1, 1.2, 1.2])
+        lr = c[0].text_input("LR No.", key=f"lr{n}")
+        w = c[1].number_input("Net Weight (MT)", 0.0, value=None, step=0.01, format="%.3f", placeholder="32.820", key=f"w{n}")
+        rate = c[2].number_input("Rate/MT (₹)", 0.0, value=None, step=1.0, placeholder="Master wala", key=f"rt{n}",
                                  help="Khali chhodne par Master & Setup me likha material ka rate lagega.")
-        t = c[2].text_input("Time", placeholder="14:03 ya 1403", key=f"t{n}")
-        ch = c[3].text_input("Challan no.", key=f"c{n}")
-        rm = c[4].text_input("Remarks", key=f"r{n}")
+        t = c[3].text_input("Time", placeholder="14:03 ya 1403", key=f"t{n}")
+        ch = c[4].text_input("Challan no.", key=f"c{n}")
+        rm = c[5].text_input("Remarks", key=f"r{n}")
         c = st.columns([1, 3], vertical_alignment="center")
         ok = c[0].form_submit_button("+ Trip Save", key="save_trip", width="stretch")
         force = c[1].checkbox("Aisi hi trip pehle se ho to bhi save karein", key=f"f{n}")
@@ -298,6 +299,9 @@ elif page == "entry":
             st.error("Time sahi nahi hai. Aise likhein: 14:03, ya khali chhod dein.")
         elif w > 100:
             st.error("Weight 100 MT se zyada hai. KG nahi, MT me likhein (jaise 32.820).")
+        elif not force and (same := db.find_lr(lr)):
+            st.warning(f"LR No. {db.clean(lr)} pehle se likha hai: {same[0]['vehicle']}, {R.dmy(same[0]['date'])}. "
+                       "Phir bhi save karna ho to tick lagakar dobara save karein.")
         elif not force and db.find_dup(d, v, tm, w):
             st.warning("Aisi trip pehle se likhi hai (same truck, date aur " + ("time" if tm else "weight") + "). "
                        "Phir bhi save karni ho to tick lagakar dobara save karein.")
@@ -305,7 +309,7 @@ elif page == "entry":
             if rate is None:
                 got = db.q("SELECT rate FROM materials WHERE name=?", db.clean(mt))
                 rate = got[0]["rate"] if got else 0
-            db.add_trips([dict(date=str(d), vehicle=v, material=mt, net_wt=w, time=tm, driver=dr, challan=ch, remark=rm, rate=rate)])
+            db.add_trips([dict(date=str(d), vehicle=v, material=mt, net_wt=w, time=tm, driver=dr, challan=ch, remark=rm, rate=rate, lr_no=lr)])
             S.last = dict(date=d, vehicle=db.clean_vehicle(v), material=db.clean(mt), driver=db.clean(dr))
             S.entry_n = n + 1
             flash(f"Trip save ho gayi: {db.clean_vehicle(v)}, {w:.3f} MT, freight {rs(round(w * rate, 2), 2)}")
@@ -331,7 +335,7 @@ elif page == "entry":
         st.info("Is chunav me koi trip nahi hai.")
     else:
         rows = asc[::-1]
-        df = pd.DataFrame([{"sel": False, "id": r["id"], "date": date.fromisoformat(r["date"]), "vehicle": r["vehicle"],
+        df = pd.DataFrame([{"sel": False, "id": r["id"], "lr_no": r["lr_no"] or "", "date": date.fromisoformat(r["date"]), "vehicle": r["vehicle"],
                             "driver": r["driver"], "material": r["material"], "net_wt": r["net_wt"], "rate": r["rate"],
                             "freight": r["freight"], "time": r["time"], "challan": r["challan"] or "", "remark": r["remark"] or ""}
                            for r in rows])
@@ -345,9 +349,9 @@ elif page == "entry":
             "material": CC.SelectboxColumn("Coal Material", options=M, required=True),
             "net_wt": CC.NumberColumn("Weight (MT)", format="%.3f", min_value=0.001, max_value=100, required=True),
             "rate": money("Rate/MT", min_value=0, required=True), "freight": money("Freight"),
-            "time": "Time", "challan": "Challan", "remark": "Remarks"})
+            "lr_no": "LR No.", "time": "Time", "challan": "Challan", "remark": "Remarks"})
         old = {r["id"]: r for r in rows}
-        recs = [{**r, "date": str(r["date"])[:10], **{k: r[k] or "" for k in ("driver", "time", "challan", "remark")}}
+        recs = [{**r, "date": str(r["date"])[:10], **{k: r[k] or "" for k in ("lr_no", "driver", "time", "challan", "remark")}}
                 for r in ed.to_dict("records")]
         chosen = [r["id"] for r in recs if r["sel"]]
         ups = [r for r in recs if any(r[k] != (old[r["id"]][k] or ("" if isinstance(r[k], str) else 0)) for k in db.FIELDS)]
@@ -378,15 +382,15 @@ elif page == "entry":
                 if st.button("Haan, delete karein", key="del_trip"):
                     db.save_edits([], chosen)
                     done(f"{len(chosen)} trips delete ho gayi.")
-            has = [k for k in ("rate", "freight", "challan", "remark") if any(r[k] for r in asc)]
+            has = [k for k in ("lr_no", "rate", "freight", "challan", "remark") if any(r[k] for r in asc)]
             hl = {r["number"] for r in db.q("SELECT number FROM trucks WHERE highlight=1")}
             tt = title + "".join(" | " + ", ".join(f) for f in (fv, fm, fd) if f)
             st.download_button("Print / PDF", R.pdf(asc, tt, has, hl, company), "Trip Report.pdf", "application/pdf")
             st.download_button("Export CSV", csv_bytes(pd.DataFrame([{x[1]: R.cell(r, x[0]).replace(",", "") if x[0] in ("rate", "freight")
-                               else R.cell(r, x[0]) for x in R.cols_for(["rate", "freight", "challan", "remark"])} for r in asc])), "Trips.csv", "text/csv")
+                               else R.cell(r, x[0]) for x in R.cols_for(["lr_no", "rate", "freight", "challan", "remark"])} for r in asc])), "Trips.csv", "text/csv")
 
     with st.expander("Purani Excel sheet se trips import karein"):
-        st.write("Sheet me yeh column hone chahiye: DATE, VEHICLE, MATERIAL, NET WT, TIME, DRIVER. Rate Master wala lagega.")
+        st.write("Sheet me yeh column hone chahiye: DATE, VEHICLE, MATERIAL, NET WT, TIME, DRIVER. LR NO ka column ho to woh bhi aa jayega. Rate Master wala lagega.")
         up = st.file_uploader("Excel file (.xlsx)", type=["xlsx"])
         if up:
             KEYS = [("date", "DATE"), ("vehicle", "VE"), ("material", "MATERIAL"),
@@ -407,6 +411,7 @@ elif page == "entry":
                         found = {k: next((j for j, h in enumerate(head) if h.startswith(p)), None) for k, p in KEYS}
                         if None not in found.values():
                             cmap = found
+                            lr_col = next((j for j, h in enumerate(head) if h.startswith(("LR", "L.R"))), None)
                         continue
                     g = {k: row[j] for k, j in cmap.items()}
                     if pd.isna(g["date"]) or pd.isna(g["net_wt"]):
@@ -426,7 +431,8 @@ elif page == "entry":
                     if (str(dt.date()), db.clean_vehicle(g["vehicle"]), tm) in have:
                         dup += 1
                     else:
-                        good.append({**g, "date": str(dt.date()), "net_wt": wt, "time": tm, "rate": rates.get(db.clean(g["material"]), 0)})
+                        good.append({**g, "date": str(dt.date()), "net_wt": wt, "time": tm, "lr_no": "" if lr_col is None or pd.isna(row[lr_col]) else re.sub(r"\.0$", "", str(row[lr_col])),
+                                     "rate": rates.get(db.clean(g["material"]), 0)})
             st.write(f"Nayi trips: **{len(good)}**, pehle se maujood: **{dup}**, galat line: **{len(bad)}**")
             if bad:
                 st.warning("Yeh lines import nahi hongi, inhe sheet me sudharein: " + "; ".join(bad[:30]))
@@ -653,8 +659,9 @@ elif page == "report":
     c = st.columns(3)
     order = c[0].radio("Kram", ["Entry ke hisab se", "Time ke hisab se"], horizontal=True)
     look = c[1].radio("PDF / Excel ka rang", ["White (print)", "Black (sheet jaisa)"], horizontal=True)
-    extra = c[2].multiselect("Aur column jodein", ["rate", "freight", "challan", "remark"], placeholder="Koi nahi",
-                             format_func={"rate": "Rate/MT", "freight": "Freight", "challan": "Challan no.", "remark": "Remark"}.get)
+    extra = c[2].multiselect("Aur column jodein", ["lr_no", "rate", "freight", "challan", "remark"], placeholder="Koi nahi",
+                             default=["lr_no"] if any(db.q("SELECT id FROM trips WHERE lr_no<>'' LIMIT 1")) else [],
+                             format_func={"lr_no": "LR No.", "rate": "Rate/MT", "freight": "Freight", "challan": "Challan no.", "remark": "Remark"}.get)
     rows = db.trips(d1, d2, fv, fm, fd, order.startswith("Time"))
     if not rows:
         st.info("Is chunav me koi trip nahi mili.")

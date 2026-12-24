@@ -7,7 +7,7 @@ from pathlib import Path
 import requests
 import streamlit as st
 
-VERSION = 2
+VERSION = 3
 IST = timezone(timedelta(hours=5, minutes=30))
 PAPER_TYPES = ["Registration (RC)", "Fitness", "Insurance", "Permit (State)",
                "National Permit", "PUC", "Road Tax"]
@@ -15,7 +15,7 @@ TABLES = {  # restore me isi kram se data jata hai
     "settings": "k v", "trucks": "id number owner model chassis engine capacity highlight commission",
     "materials": "name rate", "drivers": "name mobile licence licence_expiry pay_type pay_rate",
     "staff": "name role mobile salary",
-    "trips": "id date vehicle material net_wt time driver challan remark rate",
+    "trips": "id date vehicle material net_wt time driver challan remark rate lr_no",
     "papers": "id truck_id type number issue expiry agency amount remark file active saved_at",
     "expenses": "id date vehicle category litres amount mode vendor remark charge_owner",
     "ledger": "id date party_type party entry amount mode month remark"}
@@ -203,14 +203,14 @@ def _ensure(c, rows):
                       [(n,) for n in sorted({t[key] for t in rows} - {""})])
 
 
-FIELDS = ("date", "vehicle", "material", "net_wt", "time", "driver", "challan", "remark", "rate")
+FIELDS = ("date", "vehicle", "material", "net_wt", "time", "driver", "challan", "remark", "rate", "lr_no")
 
 
 def _norm(t):
     return {**t, "vehicle": clean_vehicle(t["vehicle"]), "material": clean(t["material"]),
             "driver": clean(t.get("driver")), "time": t.get("time") or "",
             "rate": float(t.get("rate") or 0), "net_wt": round(float(t["net_wt"]), 3),
-            "challan": str(t.get("challan") or "").strip(),
+            "lr_no": clean(t.get("lr_no")), "challan": str(t.get("challan") or "").strip(),
             "remark": str(t.get("remark") or "").strip()}
 
 
@@ -218,6 +218,10 @@ def find_dup(d, vehicle, time, wt):
     """Time likha ho to time se, warna weight se milata hai."""
     col, val = ("time", time) if time else ("net_wt", round(float(wt), 3))
     return q(f"SELECT id FROM trips WHERE date=? AND vehicle=? AND {col}=?", str(d), clean_vehicle(vehicle), val)
+
+
+def find_lr(lr):
+    return q("SELECT date, vehicle FROM trips WHERE lr_no=? LIMIT 1", clean(lr)) if clean(lr) else []
 
 
 def trip_keys():
@@ -228,7 +232,7 @@ def add_trips(rows):
     rows = [_norm(t) for t in rows]
     with conn() as c:
         _ensure(c, rows)
-        c.executemany(f"INSERT INTO trips({','.join(FIELDS)}) VALUES(?,?,?,?,?,?,?,?,?)",
+        c.executemany(f"INSERT INTO trips({','.join(FIELDS)}) VALUES({','.join('?' * len(FIELDS))})",
                       [tuple(t[f] for f in FIELDS) for t in rows])
 
 

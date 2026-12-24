@@ -1,6 +1,7 @@
 -- TRUCK TRIP REGISTER: naya format (kharcha, driver, staff, owner ka hisab)
 -- supabase_setup.sql ke BAAD, sirf ek baar chalayein. Purana data waisa hi rehta hai.
 alter table truck_trip.trips add column if not exists rate double precision not null default 0;
+alter table truck_trip.trips add column if not exists lr_no text default '';
 alter table truck_trip.trips drop constraint if exists trips_time_check;
 alter table truck_trip.trips add constraint trips_time_check check (time ~ '^(\d{2}:\d{2})?$');
 alter table truck_trip.trucks add column if not exists commission double precision not null default 0;
