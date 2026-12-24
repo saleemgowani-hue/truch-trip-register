@@ -1,5 +1,6 @@
 import base64
 import calendar
+import importlib
 import re
 import time
 from datetime import date, datetime, timedelta
@@ -12,6 +13,13 @@ import streamlit as st
 
 import db
 import reports as R
+
+# GitHub par naya code aane ke baad Streamlit purane db.py / reports.py ko memory me rakh sakta hai.
+# Code badalne par VERSION teeno file me ek saath badhayein.
+VERSION = 2
+if getattr(db, "VERSION", 0) != VERSION or getattr(R, "VERSION", 0) != VERSION:
+    db = importlib.reload(db)
+    R = importlib.reload(R)
 
 st.set_page_config(page_title="Truck Trip Register", page_icon="🚛", layout="wide", initial_sidebar_state="collapsed")
 try:

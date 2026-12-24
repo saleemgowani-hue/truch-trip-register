@@ -15,6 +15,7 @@ from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Space
 
 from db import today
 
+VERSION = 2
 COLS = [("date", "DATE", 14), ("vehicle", "VEHICLE", 17), ("material", "MATERIAL", 20),
         ("net_wt", "NET WT. (MT)", 15), ("time", "TIME", 10), ("driver", "DRIVER", 18)]
 EXTRA = [("rate", "RATE/MT", 12), ("freight", "FREIGHT (RS)", 16), ("challan", "CHALLAN NO.", 16), ("remark", "REMARK", 22)]

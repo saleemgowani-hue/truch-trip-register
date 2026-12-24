@@ -7,6 +7,7 @@ from pathlib import Path
 import requests
 import streamlit as st
 
+VERSION = 2
 IST = timezone(timedelta(hours=5, minutes=30))
 PAPER_TYPES = ["Registration (RC)", "Fitness", "Insurance", "Permit (State)",
                "National Permit", "PUC", "Road Tax"]
