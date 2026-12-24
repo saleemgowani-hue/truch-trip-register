@@ -17,7 +17,7 @@ from db import today
 
 COLS = [("date", "DATE", 14), ("vehicle", "VEHICLE", 17), ("material", "MATERIAL", 20),
         ("net_wt", "NET WT. (MT)", 15), ("time", "TIME", 10), ("driver", "DRIVER", 18)]
-EXTRA = [("challan", "CHALLAN NO.", 16), ("remark", "REMARK", 22)]
+EXTRA = [("rate", "RATE/MT", 12), ("freight", "FREIGHT (RS)", 16), ("challan", "CHALLAN NO.", 16), ("remark", "REMARK", 22)]
 STATUS = {"EXPIRED": ("#C62828", "EXPIRED"), "RENEW": ("#B45309", "RENEW KAREIN"),
           "OK": ("#2E7D32", "OK")}
 
@@ -31,18 +31,25 @@ def cols_for(extra):
 
 
 def cell(r, k):
-    return dmy(r[k]) if k == "date" else f"{r[k]:.3f}" if k == "net_wt" else str(r[k])
+    return dmy(r[k]) if k == "date" else f"{r[k]:.3f}" if k == "net_wt" else (
+        f"{r[k]:,.2f}" if k in ("rate", "freight") else str(r[k] or ""))
 
 
 def total(rows):
     return round(sum(r["net_wt"] for r in rows), 3)
 
 
+def tot_cells(rows, cols):
+    f = sum(r.get("freight", 0) for r in rows)
+    d = {"date": "TOTAL", "material": f"{len(rows)} TRIPS", "net_wt": f"{total(rows):.3f}", "freight": f"{f:,.2f}"}
+    return [d.get(c[0], "") for c in cols]
+
+
 def summary(rows, key):
     d = defaultdict(lambda: [0, 0.0])
     for r in rows:
-        d[r[key]][0] += 1
-        d[r[key]][1] += r["net_wt"]
+        d[r[key] or "(nahi likha)"][0] += 1
+        d[r[key] or "(nahi likha)"][1] += r["net_wt"]
     return sorted(((k, n, round(w, 3)) for k, (n, w) in d.items()), key=lambda t: -t[1])
 
 
@@ -59,8 +66,7 @@ def html(rows, title, extra, hl):
         h.append("<tr>" + "".join(
             f'<td{" class=hl" if c[0] == "vehicle" and r["vehicle"] in hl else ""}>'
             f"{escape(cell(r, c[0]))}</td>" for c in cols) + "</tr>")
-    h.append(f'<tr class="t"><td>TOTAL</td><td></td><td>{len(rows)} TRIPS</td>'
-             f'<td>{total(rows):.3f}</td>' + "<td></td>" * (len(cols) - 4) + "</tr></table></div>")
+    h.append('<tr class="t">' + "".join(f"<td>{v}</td>" for v in tot_cells(rows, cols)) + "</tr></table></div>")
     return "".join(h)
 
 
@@ -102,16 +108,19 @@ def excel(rows, title, extra, hl, company="", dark=True):
                 v, fmt = date.fromisoformat(v), "DD-MM-YYYY"
             elif k == "net_wt":
                 fmt = "0.000"
+            elif k in ("rate", "freight"):
+                fmt = "#,##0.00"
             elif k == "time":
-                v, fmt = time.fromisoformat(v), "HH:MM"
+                v, fmt = (time.fromisoformat(v) if v else ""), "HH:MM"
             on = k == "vehicle" and v in hl
             put(ws, r, i, v, *(("1257B0", "00FF2A") if on else ()), fmt=fmt)
     if rows:
         ws.auto_filter.ref = f"A{head}:{get_column_letter(n)}{r}"
     r += 1
-    for i in range(1, n + 1):
-        put(ws, r, i, {1: "TOTAL", 3: f"{len(rows)} TRIPS", 4: total(rows)}.get(i),
-            "00E600", "000000", fmt="0.000" if i == 4 else None)
+    sums = {"net_wt": (total(rows), "0.000"), "freight": (round(sum(z.get("freight", 0) for z in rows), 2), "#,##0.00")}
+    for i, (k, v) in enumerate(zip([c[0] for c in cols], tot_cells(rows, cols)), 1):
+        v, fmt = sums.get(k, (v or None, None))
+        put(ws, r, i, v, "00E600", "000000", fmt=fmt)
     ws.print_title_rows = f"{head}:{head}"
     ws.page_setup.paperSize, ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 9, 1, 0
     ws.sheet_properties.pageSetUpPr.fitToPage = True
@@ -173,7 +182,7 @@ def pdf(rows, title, extra, hl, company="", dark=False):
                      for c in cols])
         if on:
             style.append(("BACKGROUND", (1, i), (1, i), colors.HexColor("#1257B0")))
-    data.append(["TOTAL", "", f"{len(rows)} TRIPS", f"{total(rows):.3f}"] + [""] * (len(cols) - 4))
+    data.append(tot_cells(rows, cols))
     style += [("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#00E600")),
               ("TEXTCOLOR", (0, -1), (-1, -1), colors.black)]
     story = ([Paragraph(escape(company), _p(15))] if company else []) + [
@@ -189,6 +198,25 @@ def pdf(rows, title, extra, hl, company="", dark=False):
             ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
         story += [KeepTogether(t) if len(d) < 30 else t, Spacer(1, 4 * mm)]
     return _build(story, wide)
+
+
+def table_pdf(title, heads, rows, widths, company="", right=(), notes=()):
+    """Aam table: aakhri line TOTAL jaisi moti dikhti hai agar pehla cell 'TOTAL' ho."""
+    wide = len(heads) > 6
+    avail = (landscape(A4) if wide else A4)[0] - 24 * mm
+    d = [heads] + [[Paragraph(escape(str(v)), _p(9, bold=row[0] == "TOTAL", align=2 if i in right else 0))
+                    for i, v in enumerate(row)] for row in rows]
+    st = [("FONT", (0, 0), (-1, 0), "Helvetica-Bold", 9), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#16255C")),
+          ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("GRID", (0, 0), (-1, -1), .5, colors.grey),
+          ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+          ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5)]
+    st += [("ALIGN", (i, 0), (i, 0), "RIGHT") for i in right]
+    if rows and rows[-1][0] == "TOTAL":
+        st.append(("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E3ECF8")))
+    return _build(([Paragraph(escape(company), _p(15))] if company else []) + [
+        Paragraph(escape(title), _p(12)), Spacer(1, 4 * mm),
+        Table(d, [avail * w / sum(widths) for w in widths], repeatRows=1, style=TableStyle(st)), Spacer(1, 4 * mm)]
+        + [Paragraph(escape(n), _p(10.5, align=0)) for n in notes], wide)
 
 
 def papers_pdf(rows, days_text, company=""):

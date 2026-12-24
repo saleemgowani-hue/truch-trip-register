@@ -1,7 +1,7 @@
 # Truck Trip Register (online)
 SSG Softech Solution | 9993199719
 
-1. **Supabase:** SQL Editor me `supabase_setup.sql` poora paste karke RUN karein.
+1. **Supabase:** SQL Editor me pehle `supabase_setup.sql`, phir `supabase_update.sql` poora paste karke RUN karein (dono ek-ek baar).
 2. **GitHub:** nayi *private* repo me yeh saari files upload karein.
 3. **Streamlit Cloud:** Create app, repo chunein, main file `app.py`.
 4. **Advanced settings > Secrets** me yeh bharein:
